@@ -9,7 +9,6 @@ import type { Participant } from "livekit-client";
 import type {
   ChangeEvent,
   PointerEvent as ReactPointerEvent,
-  WheelEvent as ReactWheelEvent,
 } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
@@ -31,8 +30,10 @@ import {
   clampWorksheetZoom,
   getAnchorScrollDelta,
   getBoardAnchor,
+  getGestureZoom,
   getPinchGeometry,
   getPinchZoom,
+  getWheelZoom,
   type PinchPoint,
 } from "@/lib/worksheet-pinch-zoom";
 
@@ -62,6 +63,8 @@ type PinchInteraction = {
 };
 
 type PendingPinchAnchor = { anchor: PinchPoint; center: PinchPoint };
+
+type WebkitGestureEvent = Event & { scale: number; clientX?: number; clientY?: number };
 
 const PDF_WORKER_SRC = new URL(
   "pdfjs-dist/build/pdf.worker.mjs",
@@ -311,6 +314,9 @@ export function ConsultationRoom({
   const pinchInteractionRef = useRef<PinchInteraction | null>(null);
   const pendingPinchAnchorRef = useRef<PendingPinchAnchor | null>(null);
   const renderedZoomRef = useRef(1);
+  const wheelZoomRef = useRef<number | null>(null);
+  const webkitGestureRef = useRef<{ zoom: number; anchor: PinchPoint; center: PinchPoint } | null>(null);
+  const trackpadZoomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const [activePoints, setActivePoints] = useState<WhiteboardPoint[]>([]);
   const [imageNaturalSize, setImageNaturalSize] = useState<DocumentSize | null>(
@@ -339,6 +345,7 @@ export function ConsultationRoom({
   const [selectedTool, setSelectedTool] = useState<WhiteboardTool>("pen");
   const [isPanning, setIsPanning] = useState(false);
   const [isPinching, setIsPinching] = useState(false);
+  const [isTrackpadZooming, setIsTrackpadZooming] = useState(false);
   const [showBottomToolbar, setShowBottomToolbar] = useState(true);
   const [showBoardOptions, setShowBoardOptions] = useState(false);
   const {
@@ -739,7 +746,7 @@ export function ConsultationRoom({
   ]);
 
   useEffect(() => {
-    if (isPinching) {
+    if (isPinching || isTrackpadZooming) {
       worksheetPdfRenderVersionRef.current += 1;
       worksheetPdfRenderTaskRef.current?.cancel();
       worksheetPdfRenderTaskRef.current = null;
@@ -772,7 +779,7 @@ export function ConsultationRoom({
       window.cancelAnimationFrame(frameId);
       observer.disconnect();
     };
-  }, [isPinching, renderWorksheetPdfPage, worksheetPdfDocument]);
+  }, [isPinching, isTrackpadZooming, renderWorksheetPdfPage, worksheetPdfDocument]);
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
@@ -886,8 +893,15 @@ export function ConsultationRoom({
     panInteractionRef.current = null;
     pinchInteractionRef.current = null;
     pendingPinchAnchorRef.current = null;
+    wheelZoomRef.current = null;
+    webkitGestureRef.current = null;
+    if (trackpadZoomTimerRef.current !== null) {
+      clearTimeout(trackpadZoomTimerRef.current);
+      trackpadZoomTimerRef.current = null;
+    }
     setIsPanning(false);
     setIsPinching(false);
+    setIsTrackpadZooming(false);
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -1055,6 +1069,7 @@ export function ConsultationRoom({
   };
 
   const setClampedQuestionZoom = (nextZoom: number) => {
+    wheelZoomRef.current = null;
     setQuestionZoom(clampWorksheetZoom(nextZoom));
     queueBoardResize();
   };
@@ -1087,16 +1102,114 @@ export function ConsultationRoom({
     });
   };
 
-  const handleWorksheetWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+  useEffect(() => {
     const surface = worksheetSurfaceRef.current;
+    if (!surface) return;
 
-    if (!surface || !event.shiftKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) {
-      return;
-    }
+    const zoomAt = (zoom: number, center: PinchPoint, anchor: PinchPoint) => {
+      const pending = { anchor, center };
+      pendingPinchAnchorRef.current = pending;
+      if (zoom === renderedZoomRef.current) {
+        applyPinchAnchor(pending);
+        pendingPinchAnchorRef.current = null;
+      }
+      setQuestionZoom(zoom);
+    };
 
-    event.preventDefault();
-    surface.scrollLeft += event.deltaY;
-  };
+    const markZooming = () => {
+      setIsTrackpadZooming(true);
+      if (trackpadZoomTimerRef.current !== null) clearTimeout(trackpadZoomTimerRef.current);
+      trackpadZoomTimerRef.current = setTimeout(() => {
+        wheelZoomRef.current = null;
+        setIsTrackpadZooming(false);
+        trackpadZoomTimerRef.current = null;
+      }, 180);
+    };
+
+    const getCenter = (event: { clientX?: number; clientY?: number }) => {
+      const bounds = surface.getBoundingClientRect();
+      return {
+        x: event.clientX ?? bounds.left + bounds.width / 2,
+        y: event.clientY ?? bounds.top + bounds.height / 2,
+      };
+    };
+
+    const onWheel = (event: WheelEvent) => {
+      const canvas = canvasRef.current;
+      if (isPanMode && event.ctrlKey && canvas) {
+        // Trackpad pinch is commonly delivered as a Ctrl+wheel event.
+        event.preventDefault();
+        if (webkitGestureRef.current) return;
+        const bounds = canvas.getBoundingClientRect();
+        if (!bounds.width || !bounds.height) return;
+        const center = getCenter(event);
+        const zoom = getWheelZoom(
+          wheelZoomRef.current ?? renderedZoomRef.current,
+          event.deltaY,
+          event.deltaMode,
+          surface.clientHeight,
+        );
+        wheelZoomRef.current = zoom;
+        markZooming();
+        zoomAt(zoom, center, getBoardAnchor(center, bounds));
+        return;
+      }
+
+      if (event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        event.preventDefault();
+        const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? surface.clientWidth : 1;
+        surface.scrollLeft += event.deltaY * scale;
+      }
+    };
+
+    const onGestureStart = (event: Event) => {
+      if (!isPanMode) return;
+      event.preventDefault();
+      // Touchscreen pointers already handle the same gesture on iOS.
+      if (panPointersRef.current.size || !canvasRef.current) return;
+      const center = getCenter(event as WebkitGestureEvent);
+      const bounds = canvasRef.current.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return;
+      webkitGestureRef.current = {
+        zoom: renderedZoomRef.current,
+        anchor: getBoardAnchor(center, bounds),
+        center,
+      };
+      markZooming();
+    };
+
+    const onGestureChange = (event: Event) => {
+      const gesture = webkitGestureRef.current;
+      if (!isPanMode || !gesture) return;
+      event.preventDefault();
+      const scale = (event as WebkitGestureEvent).scale;
+      if (!Number.isFinite(scale) || scale <= 0) return;
+      markZooming();
+      zoomAt(getGestureZoom(gesture.zoom, scale), gesture.center, gesture.anchor);
+    };
+
+    const onGestureEnd = (event: Event) => {
+      if (!webkitGestureRef.current) return;
+      event.preventDefault();
+      webkitGestureRef.current = null;
+      markZooming();
+    };
+
+    surface.addEventListener("wheel", onWheel, { passive: false });
+    surface.addEventListener("gesturestart", onGestureStart, { passive: false });
+    surface.addEventListener("gesturechange", onGestureChange, { passive: false });
+    surface.addEventListener("gestureend", onGestureEnd, { passive: false });
+    return () => {
+      surface.removeEventListener("wheel", onWheel);
+      surface.removeEventListener("gesturestart", onGestureStart);
+      surface.removeEventListener("gesturechange", onGestureChange);
+      surface.removeEventListener("gestureend", onGestureEnd);
+      if (trackpadZoomTimerRef.current !== null) clearTimeout(trackpadZoomTimerRef.current);
+      trackpadZoomTimerRef.current = null;
+      wheelZoomRef.current = null;
+      webkitGestureRef.current = null;
+    };
+  }, [applyPinchAnchor, isPanMode]);
 
   const selectWhiteboardTool = (tool: WhiteboardTool, fitToView = false) => {
     resetPanInteraction();
@@ -1432,7 +1545,7 @@ export function ConsultationRoom({
             </div>
             {isPanMode ? (
               <p className="px-2 py-1 text-xs text-slate-500">
-                Drag with one finger to move. Pinch with two fingers to zoom.
+                Drag to move. Pinch on a screen or touchpad to zoom; use two fingers to scroll.
               </p>
             ) : null}
             {activeInstrument ? (
@@ -1461,7 +1574,6 @@ export function ConsultationRoom({
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={(event) => finishPointer(event)}
-            onWheel={handleWorksheetWheel}
             ref={worksheetSurfaceRef}
             style={{
               backgroundImage:
