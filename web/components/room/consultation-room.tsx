@@ -11,7 +11,7 @@ import type {
   PointerEvent as ReactPointerEvent,
   WheelEvent as ReactWheelEvent,
 } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useBoardFullscreen } from "@/components/room/use-board-fullscreen";
 import { GeometryInstrumentPanel, GeometryInstruments } from "@/components/room/geometry-instruments";
@@ -27,6 +27,14 @@ import type {
 import type { LessonWorksheet, LiveKitRole } from "@/lib/types";
 import { formatSeconds } from "@/lib/utils";
 import { validateWorksheetFile } from "@/lib/worksheet-files";
+import {
+  clampWorksheetZoom,
+  getAnchorScrollDelta,
+  getBoardAnchor,
+  getPinchGeometry,
+  getPinchZoom,
+  type PinchPoint,
+} from "@/lib/worksheet-pinch-zoom";
 
 type PdfJsModule = typeof import("pdfjs-dist");
 type PdfDocumentProxy = Awaited<ReturnType<PdfJsModule["getDocument"]>["promise"]>;
@@ -40,11 +48,20 @@ type DocumentSize = {
 type QuestionPosition = "center" | "left" | "right";
 
 type PanInteraction = {
+  pointerId: number;
   pointerX: number;
   pointerY: number;
   scrollLeft: number;
   scrollTop: number;
 };
+
+type PinchInteraction = {
+  anchor: PinchPoint;
+  distance: number;
+  zoom: number;
+};
+
+type PendingPinchAnchor = { anchor: PinchPoint; center: PinchPoint };
 
 const PDF_WORKER_SRC = new URL(
   "pdfjs-dist/build/pdf.worker.mjs",
@@ -288,7 +305,12 @@ export function ConsultationRoom({
   } | null>(null);
   const worksheetPdfRenderVersionRef = useRef(0);
   const currentStrokeRef = useRef<WhiteboardStroke | null>(null);
+  const strokePointerIdRef = useRef<number | null>(null);
   const panInteractionRef = useRef<PanInteraction | null>(null);
+  const panPointersRef = useRef(new Map<number, PinchPoint>());
+  const pinchInteractionRef = useRef<PinchInteraction | null>(null);
+  const pendingPinchAnchorRef = useRef<PendingPinchAnchor | null>(null);
+  const renderedZoomRef = useRef(1);
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const [activePoints, setActivePoints] = useState<WhiteboardPoint[]>([]);
   const [imageNaturalSize, setImageNaturalSize] = useState<DocumentSize | null>(
@@ -316,6 +338,7 @@ export function ConsultationRoom({
   const [selectedSize, setSelectedSize] = useState(4);
   const [selectedTool, setSelectedTool] = useState<WhiteboardTool>("pen");
   const [isPanning, setIsPanning] = useState(false);
+  const [isPinching, setIsPinching] = useState(false);
   const [showBottomToolbar, setShowBottomToolbar] = useState(true);
   const [showBoardOptions, setShowBoardOptions] = useState(false);
   const {
@@ -425,6 +448,26 @@ export function ConsultationRoom({
       : questionPosition === "right"
         ? "justify-end"
         : "justify-center";
+
+  const applyPinchAnchor = useCallback((pending: PendingPinchAnchor) => {
+    const surface = worksheetSurfaceRef.current;
+    const canvas = canvasRef.current;
+    if (!surface || !canvas) return;
+
+    const bounds = canvas.getBoundingClientRect();
+    const delta = getAnchorScrollDelta(pending.anchor, pending.center, bounds);
+    surface.scrollLeft += delta.x;
+    surface.scrollTop += delta.y;
+  }, []);
+
+  useLayoutEffect(() => {
+    renderedZoomRef.current = questionZoom;
+    const pending = pendingPinchAnchorRef.current;
+    if (pending) {
+      applyPinchAnchor(pending);
+      pendingPinchAnchorRef.current = null;
+    }
+  }, [applyPinchAnchor, questionZoom, worksheetContentSize.height, worksheetContentSize.width]);
 
   const tools = useMemo(
     () =>
@@ -696,6 +739,13 @@ export function ConsultationRoom({
   ]);
 
   useEffect(() => {
+    if (isPinching) {
+      worksheetPdfRenderVersionRef.current += 1;
+      worksheetPdfRenderTaskRef.current?.cancel();
+      worksheetPdfRenderTaskRef.current = null;
+      return;
+    }
+
     if (!worksheetPdfDocument) {
       return;
     }
@@ -722,9 +772,9 @@ export function ConsultationRoom({
       window.cancelAnimationFrame(frameId);
       observer.disconnect();
     };
-  }, [renderWorksheetPdfPage, worksheetPdfDocument]);
+  }, [isPinching, renderWorksheetPdfPage, worksheetPdfDocument]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
 
     if (!canvas) {
@@ -808,28 +858,73 @@ export function ConsultationRoom({
 
     const completedStroke = currentStrokeRef.current;
     currentStrokeRef.current = null;
+    strokePointerIdRef.current = null;
     setActivePoints([]);
     onStrokeComplete(completedStroke);
   };
 
-  const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+  const startPinch = () => {
+    const points = [...panPointersRef.current.values()];
+    const canvas = canvasRef.current;
+    if (points.length !== 2 || !canvas) return;
+
+    const { center, distance } = getPinchGeometry(points[0], points[1]);
+    const bounds = canvas.getBoundingClientRect();
+    if (distance < 8 || !bounds.width || !bounds.height) return;
+
+    pinchInteractionRef.current = {
+      anchor: getBoardAnchor(center, bounds),
+      distance,
+      zoom: renderedZoomRef.current,
+    };
+    panInteractionRef.current = null;
+    setIsPinching(true);
+  };
+
+  const resetPanInteraction = () => {
+    panPointersRef.current.clear();
+    panInteractionRef.current = null;
+    pinchInteractionRef.current = null;
+    pendingPinchAnchorRef.current = null;
+    setIsPanning(false);
+    setIsPinching(false);
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (isPanMode) {
       const surface = worksheetSurfaceRef.current;
+      if (!surface || event.button !== 0) return;
 
-      if (!surface) {
+      const point = { x: event.clientX, y: event.clientY };
+      if (event.pointerType === "touch") {
+        if (panPointersRef.current.size >= 2) return;
+        panPointersRef.current.set(event.pointerId, point);
+      } else if (panInteractionRef.current || panPointersRef.current.size) {
         return;
       }
 
-      panInteractionRef.current = {
-        pointerX: event.clientX,
-        pointerY: event.clientY,
-        scrollLeft: surface.scrollLeft,
-        scrollTop: surface.scrollTop,
-      };
+      if (panPointersRef.current.size === 2) {
+        panInteractionRef.current = null;
+        startPinch();
+      } else {
+        panInteractionRef.current = {
+          pointerId: event.pointerId,
+          pointerX: point.x,
+          pointerY: point.y,
+          scrollLeft: surface.scrollLeft,
+          scrollTop: surface.scrollTop,
+        };
+      }
       setIsPanning(true);
       event.currentTarget.setPointerCapture(event.pointerId);
       return;
     }
+
+    if (
+      event.target !== canvasRef.current ||
+      strokePointerIdRef.current !== null ||
+      event.button !== 0
+    ) return;
 
     const point = makePoint(event.clientX, event.clientY);
 
@@ -856,14 +951,38 @@ export function ConsultationRoom({
       size: selectedSize,
       tool: selectedTool,
     };
+    strokePointerIdRef.current = event.pointerId;
     setActivePoints([point]);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
-  const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (isPanMode && panPointersRef.current.has(event.pointerId)) {
+      panPointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      const points = [...panPointersRef.current.values()];
+      if (points.length === 2) {
+        const pinch = pinchInteractionRef.current;
+        if (!pinch) {
+          startPinch();
+          return;
+        }
+
+        const { center, distance } = getPinchGeometry(points[0], points[1]);
+        const zoom = getPinchZoom(pinch.zoom, pinch.distance, distance);
+        const pending = { anchor: pinch.anchor, center };
+        pendingPinchAnchorRef.current = pending;
+        if (zoom === renderedZoomRef.current) {
+          applyPinchAnchor(pending);
+          pendingPinchAnchorRef.current = null;
+        }
+        setQuestionZoom(zoom);
+        return;
+      }
+    }
+
     const panInteraction = panInteractionRef.current;
 
-    if (panInteraction) {
+    if (panInteraction?.pointerId === event.pointerId) {
       const surface = worksheetSurfaceRef.current;
 
       if (!surface) {
@@ -877,7 +996,7 @@ export function ConsultationRoom({
       return;
     }
 
-    if (!currentStrokeRef.current) {
+    if (!currentStrokeRef.current || strokePointerIdRef.current !== event.pointerId) {
       return;
     }
 
@@ -897,37 +1016,46 @@ export function ConsultationRoom({
     setActivePoints([...currentStrokeRef.current.points]);
   };
 
-  const handlePointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (panInteractionRef.current) {
-      panInteractionRef.current = null;
-      setIsPanning(false);
-    } else {
-      finishStroke();
+  const finishPointer = (event: ReactPointerEvent<HTMLDivElement>, cancelled = false) => {
+    const wasTouch = panPointersRef.current.delete(event.pointerId);
+    if (wasTouch || panInteractionRef.current?.pointerId === event.pointerId) {
+      pinchInteractionRef.current = null;
+      setIsPinching(false);
+      const surface = worksheetSurfaceRef.current;
+      const remaining = [...panPointersRef.current.entries()][0];
+      panInteractionRef.current = remaining && surface ? {
+        pointerId: remaining[0],
+        pointerX: remaining[1].x,
+        pointerY: remaining[1].y,
+        scrollLeft: surface.scrollLeft,
+        scrollTop: surface.scrollTop,
+      } : null;
+      setIsPanning(Boolean(panInteractionRef.current));
+    } else if (strokePointerIdRef.current === event.pointerId) {
+      if (cancelled) {
+        currentStrokeRef.current = null;
+        strokePointerIdRef.current = null;
+        setActivePoints([]);
+      } else {
+        finishStroke();
+      }
     }
 
-    event.currentTarget.releasePointerCapture(event.pointerId);
-  };
-
-  const handlePointerLeave = () => {
-    if (panInteractionRef.current) {
-      panInteractionRef.current = null;
-      setIsPanning(false);
-      return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
     }
-
-    finishStroke();
   };
 
   const handleTogglePanMode = () => {
-    panInteractionRef.current = null;
-    setIsPanning(false);
+    resetPanInteraction();
     currentStrokeRef.current = null;
+    strokePointerIdRef.current = null;
     setActivePoints([]);
     setIsPanMode((isMoving) => !isMoving);
   };
 
   const setClampedQuestionZoom = (nextZoom: number) => {
-    setQuestionZoom(Math.min(3, Math.max(0.5, Number(nextZoom.toFixed(2)))));
+    setQuestionZoom(clampWorksheetZoom(nextZoom));
     queueBoardResize();
   };
 
@@ -971,6 +1099,7 @@ export function ConsultationRoom({
   };
 
   const selectWhiteboardTool = (tool: WhiteboardTool, fitToView = false) => {
+    resetPanInteraction();
     setIsPanMode(false);
     setSelectedTool(tool);
     if (!isGeometryTool(tool)) return;
@@ -1301,6 +1430,11 @@ export function ConsultationRoom({
                 Clear board
               </Button>
             </div>
+            {isPanMode ? (
+              <p className="px-2 py-1 text-xs text-slate-500">
+                Drag with one finger to move. Pinch with two fingers to zoom.
+              </p>
+            ) : null}
             {activeInstrument ? (
               <GeometryInstrumentPanel
                 instrument={activeInstrument}
@@ -1321,7 +1455,12 @@ export function ConsultationRoom({
             </div>
           ) : null}
           <div
-            className={worksheetSurfaceClassName}
+            className={`${worksheetSurfaceClassName} ${isPanMode ? "touch-none" : ""}`}
+            onLostPointerCapture={(event) => finishPointer(event, true)}
+            onPointerCancel={(event) => finishPointer(event, true)}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={(event) => finishPointer(event)}
             onWheel={handleWorksheetWheel}
             ref={worksheetSurfaceRef}
             style={{
@@ -1412,10 +1551,6 @@ export function ConsultationRoom({
                         : "cursor-grab"
                       : "cursor-crosshair"
                   }`}
-                  onPointerDown={handlePointerDown}
-                  onPointerLeave={handlePointerLeave}
-                  onPointerMove={handlePointerMove}
-                  onPointerUp={handlePointerUp}
                   ref={canvasRef}
                 />
                 <GeometryInstruments
@@ -1425,10 +1560,11 @@ export function ConsultationRoom({
                   height={worksheetContentSize.height}
                   color={selectedColor}
                   size={selectedSize}
+                  interactive={!isPanMode}
                   lineScale={questionZoom}
                   onChange={onGeometryInstrumentChange}
                   onStrokeComplete={onStrokeComplete}
-                  onSelect={(kind) => { setIsPanMode(false); setSelectedTool(kind); }}
+                  onSelect={(kind) => { resetPanInteraction(); setIsPanMode(false); setSelectedTool(kind); }}
                 />
               </div>
             </div>

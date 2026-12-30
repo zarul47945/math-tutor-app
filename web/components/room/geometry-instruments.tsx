@@ -206,6 +206,7 @@ export function GeometryInstruments({
   color,
   size,
   lineScale = 1,
+  interactive = true,
   onChange,
   onStrokeComplete,
   onSelect,
@@ -217,6 +218,7 @@ export function GeometryInstruments({
   color: string;
   size: number;
   lineScale?: number;
+  interactive?: boolean;
   onChange: (instrument: GeometryInstrument) => void;
   onStrokeComplete: (stroke: WhiteboardStroke) => void;
   onSelect: (kind: GeometryTool) => void;
@@ -266,7 +268,7 @@ export function GeometryInstruments({
     edge?: [Point, Point],
   ) => {
     if (
-      instrument.owner !== role ||
+      !interactive || instrument.owner !== role ||
       (instrument.locked && !["trace", "sweep", "measure"].includes(action))
     )
       return;
@@ -470,13 +472,13 @@ export function GeometryInstruments({
     <g
       role="button"
       aria-label={label}
-      tabIndex={instrument.owner === role ? 0 : undefined}
+      tabIndex={interactive && instrument.owner === role ? 0 : undefined}
       aria-disabled={
-        instrument.owner !== role ||
+        !interactive || instrument.owner !== role ||
         (instrument.locked && !["measure", "sweep"].includes(action))
       }
       style={{
-        pointerEvents: instrument.owner === role ? "auto" : "none",
+        pointerEvents: interactive && instrument.owner === role ? "auto" : "none",
         cursor:
           instrument.locked && !["measure", "sweep"].includes(action)
             ? "not-allowed"
@@ -485,7 +487,7 @@ export function GeometryInstruments({
       onPointerDown={(event) => begin(event, instrument, action)}
       onKeyDown={(event) => {
         if (
-          instrument.owner !== role ||
+          !interactive || instrument.owner !== role ||
           !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(
             event.key,
           )
@@ -551,7 +553,7 @@ export function GeometryInstruments({
       stroke="transparent"
       strokeWidth={18 / scale}
       style={{
-        pointerEvents: instrument.owner === role ? "stroke" : "none",
+        pointerEvents: interactive && instrument.owner === role ? "stroke" : "none",
         cursor: "crosshair",
       }}
       onPointerDown={(event) => begin(event, instrument, "trace", [start, end])}
@@ -607,7 +609,7 @@ export function GeometryInstruments({
           const owner = instrument.owner === role;
           const body = {
             style: {
-              pointerEvents: owner ? ("auto" as const) : ("none" as const),
+              pointerEvents: interactive && owner ? ("auto" as const) : ("none" as const),
               cursor: instrument.locked ? "default" : "move",
             },
             onPointerDown: (event: ReactPointerEvent) =>
