@@ -11,9 +11,8 @@ import type {
   PointerEvent as ReactPointerEvent,
   WheelEvent as ReactWheelEvent,
 } from "react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { ClassroomDocumentViewer } from "@/components/room/classroom-document-viewer";
 import { useBoardFullscreen } from "@/components/room/use-board-fullscreen";
 import { GeometryInstrumentPanel, GeometryInstruments } from "@/components/room/geometry-instruments";
 import { Badge } from "@/components/ui/badge";
@@ -178,11 +177,11 @@ function ConsultationVideoTile({
   const displayName = participantName(participant) || label;
 
   return (
-    <div className="relative min-h-[150px] overflow-hidden rounded-2xl border border-white/10 bg-[#0b1220] shadow-2xl lg:min-h-[170px]">
-      <div className="absolute left-3 top-3 z-10 rounded-lg bg-blue-600 px-2.5 py-1.5 text-xs font-bold text-white shadow-lg">
+    <div className="relative aspect-video min-h-28 w-full overflow-hidden rounded-2xl border border-white/10 bg-[#0b1220] shadow-2xl">
+      <div className="absolute left-2 top-2 z-10 rounded-lg bg-blue-600 px-2 py-1 text-[10px] font-bold text-white shadow-lg sm:text-xs">
         {roleLabel}
       </div>
-      <div className="absolute right-3 top-3 z-10 rounded-lg bg-black/50 px-2.5 py-1.5 text-xs text-emerald-300 shadow-lg backdrop-blur">
+      <div aria-hidden="true" className="absolute right-2 top-2 z-10 hidden rounded-lg bg-black/50 px-2 py-1 text-xs text-emerald-300 shadow-lg backdrop-blur sm:block">
         ||||
       </div>
       {resolvedTrackRef ? (
@@ -192,19 +191,19 @@ function ConsultationVideoTile({
         />
       ) : (
         <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(circle_at_top,#1d4ed8,#111827_55%)]">
-          <div className="space-y-3 text-center">
-            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-white/10 text-2xl font-black text-white">
+          <div className="space-y-1.5 text-center">
+            <div className="mx-auto flex size-8 items-center justify-center rounded-full bg-white/10 text-lg font-black text-white sm:size-10 sm:text-xl">
               {displayName.charAt(0).toUpperCase()}
             </div>
-            <p className="text-sm font-semibold text-white/80">
+            <p className="hidden text-xs font-semibold text-white/80 sm:block">
               Camera is currently off
             </p>
           </div>
         </div>
       )}
-      <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/85 via-black/30 to-transparent px-4 py-3">
-        <p className="text-sm font-bold text-white">{displayName}</p>
-        <div className="rounded-full bg-black/45 px-3 py-1 text-xs font-bold uppercase tracking-[0.12em] text-white">
+      <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-1 bg-gradient-to-t from-black/85 via-black/30 to-transparent px-2 py-2 sm:px-3">
+        <p className="truncate text-xs font-bold text-white sm:text-sm">{displayName}</p>
+        <div className="shrink-0 whitespace-nowrap rounded-full bg-black/45 px-2 py-0.5 text-[10px] font-bold uppercase text-white sm:text-xs">
           {participant?.isCameraEnabled ? "Cam on" : "Cam off"}
         </div>
       </div>
@@ -290,7 +289,7 @@ export function ConsultationRoom({
   const worksheetPdfRenderVersionRef = useRef(0);
   const currentStrokeRef = useRef<WhiteboardStroke | null>(null);
   const panInteractionRef = useRef<PanInteraction | null>(null);
-  const uploadInputId = useId();
+  const uploadInputRef = useRef<HTMLInputElement>(null);
   const [activePoints, setActivePoints] = useState<WhiteboardPoint[]>([]);
   const [imageNaturalSize, setImageNaturalSize] = useState<DocumentSize | null>(
     null,
@@ -1115,20 +1114,12 @@ export function ConsultationRoom({
           </div>
         ) : null}
 
-        <section className="grid gap-4 xl:grid-cols-[260px_minmax(0,1fr)_260px]">
+        <section aria-label="Lesson cameras" className="mx-auto grid w-full max-w-lg grid-cols-2 gap-2 sm:gap-3">
           <ConsultationVideoTile
             label="Tutor"
             participant={tutorParticipant}
             roleLabel="Tutor"
             trackRef={tutorTrackRef}
-          />
-
-          <ClassroomDocumentViewer
-            canUpload={role === "teacher"}
-            isUploading={worksheetUploadPending}
-            onUploadFile={onUploadWorksheetFile}
-            signedUrl={worksheetFileUrl}
-            worksheet={worksheet}
           />
 
           <ConsultationVideoTile
@@ -1147,8 +1138,28 @@ export function ConsultationRoom({
         >
           <div className="classroom-board-header relative z-30 max-h-[40%] shrink-0 overflow-y-auto rounded-xl bg-white/95 p-1">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="px-2 py-1 text-xs font-black uppercase tracking-[0.12em] text-slate-950 sm:text-sm">
-                Question whiteboard
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="px-2 py-1 text-xs font-black uppercase tracking-[0.12em] text-slate-950 sm:text-sm">
+                  Question whiteboard
+                </div>
+                {canUploadWorksheet ? (
+                  <>
+                    <Button
+                      disabled={worksheetUploadPending}
+                      onClick={() => uploadInputRef.current?.click()}
+                    >
+                      {worksheetUploadPending ? "Uploading..." : uploadLabel}
+                    </Button>
+                    <input
+                      accept="image/png,image/jpeg,application/pdf,.png,.jpg,.jpeg,.pdf"
+                      disabled={worksheetUploadPending}
+                      hidden
+                      onChange={handleBoardUploadChange}
+                      ref={uploadInputRef}
+                      type="file"
+                    />
+                  </>
+                ) : null}
               </div>
               <div className="flex flex-wrap gap-2">
                 <Button
@@ -1182,26 +1193,6 @@ export function ConsultationRoom({
             <div
               className={`${showBoardOptions ? "flex" : "hidden"} flex-nowrap gap-2 overflow-x-auto py-2 sm:flex sm:flex-wrap [&>*]:shrink-0`}
             >
-              {canUploadWorksheet ? (
-                <>
-                  <label
-                    className={`inline-flex min-h-12 cursor-pointer items-center justify-center rounded-xl bg-blue-600 px-4 text-sm font-bold text-white transition hover:bg-blue-700 ${
-                      worksheetUploadPending ? "pointer-events-none opacity-60" : ""
-                    }`}
-                    htmlFor={uploadInputId}
-                  >
-                    {worksheetUploadPending ? "Uploading..." : uploadLabel}
-                  </label>
-                  <input
-                    accept="image/png,image/jpeg,application/pdf,.png,.jpg,.jpeg,.pdf"
-                    className="sr-only"
-                    disabled={worksheetUploadPending}
-                    id={uploadInputId}
-                    onChange={handleBoardUploadChange}
-                    type="file"
-                  />
-                </>
-              ) : null}
               {isWorksheetPdf && worksheetFileUrl && worksheetPageCount > 0 ? (
                 <div className="flex items-center gap-2 rounded-xl bg-white/90 px-2 py-1 shadow-lg">
                   {role === "teacher" ? (
